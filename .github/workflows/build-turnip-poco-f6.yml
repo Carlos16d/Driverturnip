@@ -1,0 +1,174 @@
+# Turnip (Mesa) focado no POCO F6 (Snapdragon 8s Gen 3 / Adreno 735)
+#
+# Gera um .zip no mesmo formato do Turnip_v26_0_0_R8.zip:
+#   meta.json + vulkan.ad07xx.so
+#
+# Como usar:
+#   1) Coloque este arquivo em .github/workflows/ de um repositório seu no GitHub
+#   2) Aba Actions > "Turnip POCO F6" > Run workflow
+#   3) Baixe o artefato "turnip-poco-f6" ao terminar e carregue o .zip no seu app
+#
+# Pasta opcional patches/ na raiz do repositório: todo *.patch dentro dela é
+# aplicado sobre o Mesa antes de compilar (útil para testar ajustes).
+#
+# ATENÇÃO: este workflow foi escrito sem poder ser executado de ponta a ponta
+# (ambiente sem rede). Se o meson reclamar de alguma opção, remova-a em
+# "Configurar (meson)" ou use o campo extra_meson_args.
+
+name: Turnip POCO F6
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: "Branch/tag do Mesa (main = mais recente; mesa-26.3.1 = estável)"
+        default: "main"
+      sdk:
+        description: "API do Android alvo (POCO F6 saiu com Android 14 = 34)"
+        default: "34"
+      lto:
+        description: "ThinLTO (se o link falhar, rode de novo com off)"
+        type: choice
+        options: ["thin", "off"]
+        default: "thin"
+      author:
+        description: "Autor que aparece no meta.json"
+        default: "custom"
+      extra_meson_args:
+        description: "Argumentos extras do meson (opcional)"
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      MESA_REF: ${{ inputs.mesa_ref }}
+      SDK: ${{ inputs.sdk }}
+      LTO: ${{ inputs.lto }}
+      AUTHOR: ${{ inputs.author }}
+      EXTRA_MESON_ARGS: ${{ inputs.extra_meson_args }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Dependências
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bison flex glslang-tools patchelf pkg-config zip unzip git
+          pip install --upgrade meson ninja mako pyyaml packaging
+
+      - name: Baixar o Mesa
+        run: |
+          git clone --depth 1 --branch "$MESA_REF" https://gitlab.freedesktop.org/mesa/mesa.git mesa
+          git -C mesa log -1 --format='Mesa @ %h (%cs): %s'
+
+      - name: Aplicar patches do repositório (opcional)
+        run: |
+          shopt -s nullglob
+          for p in patches/*.patch; do
+            echo ">> aplicando $p"
+            git -C mesa apply --whitespace=nowarn "$GITHUB_WORKSPACE/$p"
+          done
+
+      - name: Cross-file (NDK, aarch64, escalonamento para Cortex-X4/A720)
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "NDK=$NDK"
+          "$BIN/clang" --version | head -1
+          cat > android-aarch64.ini <<EOF
+          [binaries]
+          ar = '$BIN/llvm-ar'
+          c = '$BIN/aarch64-linux-android$SDK-clang'
+          cpp = ['$BIN/aarch64-linux-android$SDK-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-static-libstdc++']
+          c_ld = 'lld'
+          cpp_ld = 'lld'
+          strip = '$BIN/llvm-strip'
+          pkg-config = ['env', 'PKG_CONFIG_LIBDIR=/nonexistent', 'pkg-config']
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+
+          [built-in options]
+          c_args = ['-mtune=cortex-a720']
+          cpp_args = ['-mtune=cortex-a720']
+          EOF
+          echo "BIN=$BIN" >> "$GITHUB_ENV"
+
+      - name: Configurar (meson)
+        working-directory: mesa
+        run: |
+          if [ "$LTO" = "thin" ]; then
+            LTO_ARGS="-Db_lto=true -Db_lto_mode=thin"
+          else
+            LTO_ARGS="-Db_lto=false"
+          fi
+          meson setup build \
+            --cross-file ../android-aarch64.ini \
+            -Dbuildtype=release \
+            -Db_ndebug=true \
+            $LTO_ARGS \
+            -Dplatforms=android \
+            -Dplatform-sdk-version="$SDK" \
+            -Dandroid-stub=true \
+            -Dandroid-libbacktrace=disabled \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=freedreno \
+            -Dfreedreno-kmds=kgsl \
+            -Dllvm=disabled \
+            -Degl=disabled \
+            -Dgbm=disabled \
+            $EXTRA_MESON_ARGS
+
+      - name: Compilar
+        working-directory: mesa
+        run: ninja -C build
+
+      - name: Empacotar
+        run: |
+          SO=$(find mesa/build -name 'libvulkan_freedreno.so' | head -1)
+          test -n "$SO" || { echo "::error::libvulkan_freedreno.so não encontrado"; exit 1; }
+          mkdir pkg
+          cp "$SO" pkg/vulkan.ad07xx.so
+          "$BIN/llvm-strip" --strip-unneeded pkg/vulkan.ad07xx.so
+          patchelf --set-soname vulkan.ad07xx.so pkg/vulkan.ad07xx.so
+          patchelf --remove-rpath pkg/vulkan.ad07xx.so
+
+          MESA_VER=$(strings -a pkg/vulkan.ad07xx.so | grep -m1 -E '^Mesa [0-9]+\.[0-9]+' | sed 's/^Mesa //' || true)
+          VK_PATCH=$(grep -m1 -E '#define VK_HEADER_VERSION ' mesa/include/vulkan/vulkan_core.h | awk '{print $3}' || true)
+          echo "Mesa: ${MESA_VER:-?} | Vulkan 1.4.${VK_PATCH:-?}"
+          strings -a pkg/vulkan.ad07xx.so | grep -qx 'FD735' || echo "::warning::FD735 (Adreno 735) não encontrado no binário"
+
+          cat > pkg/meta.json <<EOF
+          {
+            "schemaVersion": 1,
+            "name": "Turnip POCO F6 - Mesa ${MESA_VER:-$MESA_REF}",
+            "description": "Mesa $MESA_REF compilado para Adreno 735 (POCO F6), API $SDK",
+            "author": "$AUTHOR",
+            "packageVersion": "1",
+            "vendor": "Mesa",
+            "driverVersion": "Vulkan 1.4.${VK_PATCH:-0}",
+            "minApi": 27,
+            "libraryName": "vulkan.ad07xx.so"
+          }
+          EOF
+
+          SAFE=$(echo "${MESA_VER:-$MESA_REF}" | tr -c 'A-Za-z0-9._-' '_')
+          (cd pkg && zip -9 "../Turnip_POCO-F6_${SAFE}.zip" meta.json vulkan.ad07xx.so)
+          ls -lh Turnip_POCO-F6_*.zip pkg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: turnip-poco-f6
+          path: Turnip_POCO-F6_*.zip
+          retention-days: 30
