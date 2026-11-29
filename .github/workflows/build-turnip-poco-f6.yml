@@ -41,20 +41,20 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Dependências e NDK r27c
+      - name: Dependências e seleção do NDK estável
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bison flex glslang-tools patchelf pkg-config zip unzip git wget
+          sudo apt-get install -y --no-install-recommends bison flex glslang-tools patchelf pkg-config zip unzip git
           pip install --upgrade meson ninja mako pyyaml packaging
           
-          wget -q https://google.com
-          unzip -q android-ndk-r27c-linux.zip
-          rm android-ndk-r27c-linux.zip
-          echo "CUSTOM_NDK=$PWD/android-ndk-r27c" >> "$GITHUB_ENV"
+          ls -la /usr/local/lib/android/sdk/ndk/
+          STABLE_NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | head -n 1)
+          echo "NDK selecionado: $STABLE_NDK"
+          echo "CUSTOM_NDK=$STABLE_NDK" >> "$GITHUB_ENV"
 
       - name: Baixar o Mesa
         run: |
-          git clone --depth 1 --branch "$MESA_REF" https://gitlab.freedesktop.org/mesa/mesa.git mesa
+          git clone --depth 1 --branch "$MESA_REF" https://freedesktop.org mesa
           git -C mesa log -1 --format='Mesa @ %h (%cs): %s'
 
       - name: Aplicar patches do repositório (opcional)
@@ -65,7 +65,7 @@ jobs:
             git -C mesa apply --whitespace=nowarn "$GITHUB_WORKSPACE/$p"
           done
 
-      - name: Cross-file (NDK r27c, aarch64, Cortex-A720)
+      - name: Cross-file (NDK estável, aarch64, Cortex-A720)
         run: |
           BIN="$CUSTOM_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
           "$BIN/clang" --version | head -1
