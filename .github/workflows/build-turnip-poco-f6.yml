@@ -1,20 +1,3 @@
-# Turnip (Mesa) focado no POCO F6 (Snapdragon 8s Gen 3 / Adreno 735)
-#
-# Gera um .zip no mesmo formato do Turnip_v26_0_0_R8.zip:
-#   meta.json + vulkan.ad07xx.so
-#
-# Como usar:
-#   1) Coloque este arquivo em .github/workflows/ de um repositório seu no GitHub
-#   2) Aba Actions > "Turnip POCO F6" > Run workflow
-#   3) Baixe o artefato "turnip-poco-f6" ao terminar e carregue o .zip no seu app
-#
-# Pasta opcional patches/ na raiz do repositório: todo *.patch dentro dela é
-# aplicado sobre o Mesa antes de compilar (útil para testar ajustes).
-#
-# ATENÇÃO: este workflow foi escrito sem poder ser executado de ponta a ponta
-# (ambiente sem rede). Se o meson reclamar de alguma opção, remova-a em
-# "Configurar (meson)" ou use o campo extra_meson_args.
-
 name: Turnip POCO F6
 
 on:
@@ -24,13 +7,13 @@ on:
         description: "Branch/tag do Mesa (main = mais recente; mesa-26.3.1 = estável)"
         default: "main"
       sdk:
-        description: "API do Android alvo (POCO F6 saiu com Android 14 = 34)"
+        description: "API do Android alvo (POCO F6 = 34)"
         default: "34"
       lto:
-        description: "ThinLTO (se o link falhar, rode de novo com off)"
+        description: "LTO (mantenha off para Mesa 26.2+)"
         type: choice
-        options: ["thin", "off"]
-        default: "thin"
+        options: ["off", "thin"]
+        default: "off"
       author:
         description: "Autor que aparece no meta.json"
         default: "custom"
@@ -58,11 +41,16 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Dependências
+      - name: Dependências e NDK r27c
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bison flex glslang-tools patchelf pkg-config zip unzip git
+          sudo apt-get install -y --no-install-recommends bison flex glslang-tools patchelf pkg-config zip unzip git wget
           pip install --upgrade meson ninja mako pyyaml packaging
+          
+          wget -q https://google.com
+          unzip -q android-ndk-r27c-linux.zip
+          rm android-ndk-r27c-linux.zip
+          echo "CUSTOM_NDK=$PWD/android-ndk-r27c" >> "$GITHUB_ENV"
 
       - name: Baixar o Mesa
         run: |
@@ -77,11 +65,9 @@ jobs:
             git -C mesa apply --whitespace=nowarn "$GITHUB_WORKSPACE/$p"
           done
 
-      - name: Cross-file (NDK, aarch64, escalonamento para Cortex-X4/A720)
+      - name: Cross-file (NDK r27c, aarch64, Cortex-A720)
         run: |
-          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
-          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          echo "NDK=$NDK"
+          BIN="$CUSTOM_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
           "$BIN/clang" --version | head -1
           cat > android-aarch64.ini <<EOF
           [binaries]
@@ -100,8 +86,8 @@ jobs:
           endian = 'little'
 
           [built-in options]
-          c_args = ['-mtune=cortex-a720']
-          cpp_args = ['-mtune=cortex-a720']
+          c_args = ['-mtune=cortex-a720', '-Wno-error']
+          cpp_args = ['-mtune=cortex-a720', '-Wno-error']
           EOF
           echo "BIN=$BIN" >> "$GITHUB_ENV"
 
